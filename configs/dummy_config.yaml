@@ -1,5 +1,5 @@
-# Aşama 0 duman testi: DDP + fp16 + checkpoint/resume zinciri
-batch_size: 128   # global; GPU başına batch_size / world_size
+# Stage 0 smoke test: DDP + fp16 + checkpoint/resume chain
+batch_size: 128   # global; per GPU = batch_size / world_size
 total_steps: 300
 log_every: 50
 ckpt_every: 100

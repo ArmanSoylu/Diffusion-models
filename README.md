@@ -2,14 +2,14 @@
 
 A class-conditional DDPM written in plain PyTorch, built in small phases. The goal is to train it on CIFAR-10 and show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
 
-**This is work in progress.** The training scaffold works. The model code is still a draft.
+**This is work in progress.** The training scaffold and the 2D toy model work. The U-Net is still a draft.
 
 ## Status
 
 | Phase | What | State |
 |---|---|---|
 | 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works, exercised with a dummy model and random data |
-| 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | In progress: data, noise schedule and forward process are written, the model and the training loop are not finished |
+| 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done: trained on two moons, guidance works as expected (see below and [`SUMMARY.md`](SUMMARY.md)) |
 | 2 | Class-conditional U-Net for 32×32 images (`unet.py`) | Draft, not runnable yet |
 | 3 | Training on CIFAR-10, sampling, FID | Not started |
 
@@ -43,6 +43,27 @@ python train.py --config configs/dummy_config.yaml --out run --total-steps 600
 
 `configs/dummy_config.yaml` is the smoke test for this phase: 300 steps, a checkpoint every 100. `batch_size` in the config is the global batch and is split across the GPUs.
 
+## Phase 1: toy DDPM on two moons
+
+`toy.py` runs the whole algorithm on 2D points, where every step can be plotted: noise schedule, forward process, a small MLP that predicts the noise, training with 10% label dropout, and sampling with classifier-free guidance. The 158k-parameter model trains in about 5–6 minutes on a laptop CPU.
+
+![CFG sweep](plots/toy_06_cfg.png)
+
+| Guidance γ | Samples on the requested moon | Coverage of that moon |
+|---|---|---|
+| 0 (unconditional) | ~50% | 98–100% |
+| 1 (conditional) | 100% | 99.9% |
+| 3 (amplified) | 100% | ~97% |
+
+Higher guidance trades diversity for class fidelity: at γ = 3 the moon gets thinner and its tips near the other class shrink. Sampling without the fresh noise term collapses every sample to a single point (coverage drops from 99.9% to 5%).
+
+```bash
+python toy.py             # loads run/toy_model.pt if present, otherwise trains
+python toy.py --retrain   # train from scratch
+```
+
+The script checks every step as it goes (data scale, schedule, output shape, sensitivity to t and to the label, loss range) and writes eight plots to `plots/`. [`SUMMARY.md`](SUMMARY.md) walks through each step with the plots and explains the results.
+
 ## Planned model
 
 These are the choices currently written into the drafts:
@@ -59,11 +80,12 @@ These are the choices currently written into the drafts:
 |---|---|
 | `train.py` | Training scaffold (phase 0) |
 | `configs/dummy_config.yaml` | Smoke-test configuration |
-| `toy.py` | 2D toy DDPM (phase 1, in progress) |
+| `toy.py` | 2D toy DDPM with classifier-free guidance (phase 1) |
+| `plots/` | Plots produced by `toy.py` |
+| `SUMMARY.md` | Step-by-step write-up of the toy phase: plots, results, fixes, open questions answered |
 | `unet.py` | U-Net for CIFAR-10 (phase 2, draft) |
 
 ## Next steps
 
-1. Finish the toy model and train it on two-moons, with plots of the samples
-2. Get the U-Net to run and check its shapes with a forward pass
-3. Train on CIFAR-10, add sampling, report FID and a sample grid
+1. Get the U-Net to run and check its shapes with a forward pass
+2. Train on CIFAR-10, add sampling, report FID and a sample grid
