@@ -18,7 +18,7 @@ from torch.utils.data.distributed import DistributedSampler
 # -----------------------------------------------------------------------------
 
 def setup_ddp():
-    # torchrun RANK/LOCAL_RANK/WORLD_SIZE verir; yoksa tek süreç (python train.py)
+    # torchrun sets RANK/LOCAL_RANK/WORLD_SIZE; without it, run as a single process (python train.py)
     if "RANK" not in os.environ:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         return 0, 1, device
@@ -29,7 +29,7 @@ def setup_ddp():
         device = torch.device(f"cuda:{local_rank}")
         backend = "nccl"
     else:
-        # Windows / CPU'da nccl yok
+        # no NCCL on Windows / CPU
         device = torch.device("cpu")
         backend = "gloo"
     dist.init_process_group(backend=backend)
@@ -42,7 +42,7 @@ def cleanup_ddp():
 
 
 def any_rank(flag, device):
-    # Durma kararı bütün rank'lerde aynı olmalı, yoksa biri çıkar diğeri all_reduce'ta takılır
+    # Every rank must make the same stop decision, otherwise one exits while the other hangs in all_reduce
     if not dist.is_initialized():
         return flag
     t = torch.tensor([int(flag)], device=device)
@@ -68,7 +68,7 @@ class DummyModel(nn.Module):
 
 
 def get_dummy_dataloader(per_gpu_batch, world_size, rank, seed):
-    # Sabit seed: her rank aynı veriyi görür, sampler bölüştürür
+    # Fixed seed: every rank builds the same data, the sampler splits it
     g = torch.Generator().manual_seed(seed)
     dataset = TensorDataset(torch.randn(10_000, 128, generator=g))
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
@@ -81,8 +81,8 @@ def get_dummy_dataloader(per_gpu_batch, world_size, rank, seed):
 # -----------------------------------------------------------------------------
 
 def save_checkpoint(out_dir, step, model, optimizer, scaler, cfg):
-    # Sadece rank 0 çağırır. Önce .tmp'ye yaz, sonra rename: yarım dosya kalmaz.
-    # Rotasyon: last.pt -> prev.pt, yani diskte en fazla 2 checkpoint.
+    # Called by rank 0 only. Write to .tmp first, then rename, so no half-written file is left behind.
+    # Rotation: last.pt -> prev.pt, so at most 2 checkpoints on disk.
     last = os.path.join(out_dir, "last.pt")
     tmp = last + ".tmp"
     torch.save({
@@ -102,7 +102,7 @@ def find_resume_path(args, verbose):
         if os.path.isfile(args.resume):
             return args.resume
         if verbose:
-            print(f"[uyarı] --resume bulunamadı: {args.resume} -> sıfırdan başlıyor")
+            print(f"[warning] --resume not found: {args.resume} -> starting from scratch")
     local_last = os.path.join(args.out, "last.pt")
     return local_last if os.path.isfile(local_last) else None
 
@@ -117,7 +117,7 @@ def main():
     parser.add_argument("--out", type=str, default="run")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--max-hours", type=float, default=10.5)
-    parser.add_argument("--total-steps", type=int, default=None, help="config'teki total_steps'i ezer")
+    parser.add_argument("--total-steps", type=int, default=None, help="overrides total_steps from the config")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -126,11 +126,11 @@ def main():
         cfg["total_steps"] = args.total_steps
 
     rank, world_size, device = setup_ddp()
-    is_main_process = rank == 0  # sadece rank 0 yazar: checkpoint, log
+    is_main_process = rank == 0  # only rank 0 writes: checkpoint, log
 
     try:
         global_batch = cfg["batch_size"]
-        assert global_batch % world_size == 0, f"batch_size {global_batch}, {world_size} GPU'ya bölünmüyor"
+        assert global_batch % world_size == 0, f"batch_size {global_batch} does not split evenly across {world_size} GPUs"
         per_gpu_batch = global_batch // world_size
         total_steps = cfg["total_steps"]
         log_every = cfg.get("log_every", 50)
@@ -140,23 +140,23 @@ def main():
         if is_main_process:
             os.makedirs(args.out, exist_ok=True)
             print(f"starting the training... world_size={world_size} device={device.type} "
-                  f"batch={global_batch} ({per_gpu_batch}/GPU) max={args.max_hours} saat")
+                  f"batch={global_batch} ({per_gpu_batch}/GPU) max={args.max_hours} h")
 
         torch.manual_seed(seed)
-        use_amp = device.type == "cuda"  # T4: fp16 + GradScaler, CPU'da kapalı
+        use_amp = device.type == "cuda"  # T4: fp16 + GradScaler; disabled on CPU
 
         model = DummyModel().to(device)
         optimizer = optim.AdamW(model.parameters(), lr=cfg.get("lr", 1e-3))
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-        # RESUME (DDP sarmadan önce, düz modele yükle)
+        # RESUME (load into the plain model, before wrapping it in DDP)
         start_step = 0
         resume_path = find_resume_path(args, is_main_process)
         if resume_path:
             ckpt = torch.load(resume_path, map_location="cpu")
             model.load_state_dict(ckpt["model_state"])
             optimizer.load_state_dict(ckpt["optimizer_state"])
-            if ckpt["scaler_state"]:  # CPU koşusunda scaler kapalı, state boş
+            if ckpt["scaler_state"]:  # the scaler is disabled on CPU runs, so its state is empty
                 scaler.load_state_dict(ckpt["scaler_state"])
             start_step = ckpt["step"]
             if is_main_process:
@@ -184,7 +184,7 @@ def main():
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                     output = model(batch)
-                loss = F.mse_loss(output.float(), batch)  # dummy loss, fp32'de hesapla
+                loss = F.mse_loss(output.float(), batch)  # dummy loss, computed in fp32
 
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
@@ -204,33 +204,33 @@ def main():
                 if step % ckpt_every == 0 and step < total_steps:
                     if is_main_process:
                         save_checkpoint(args.out, step, raw_model, optimizer, scaler, cfg)
-                        print(f"checkpoint yazıldı: step {step}", flush=True)
+                        print(f"checkpoint saved: step {step}", flush=True)
                     last_saved_step = step
                     if dist.is_initialized():
                         dist.barrier()
 
-                # 12 saat sınırı: bütün rank'ler birlikte durur
+                # 12-hour session limit: all ranks stop together
                 if step % log_every == 0 and any_rank(time.time() - start_time > max_seconds, device):
                     if is_main_process:
-                        print("Süre doldu, güvenli çıkış yapılıyor ve checkpoint alınıyor...")
-                    total_steps = step  # döngüden çık, aşağıda kaydet
+                        print("Time limit reached, exiting safely and saving a checkpoint...")
+                    total_steps = step  # leave the loop, save below
                     break
 
                 if step >= total_steps:
                     break
             epoch += 1
 
-        # Eğitim bitti (ya da süre doldu): son checkpoint
+        # Training finished (or time ran out): final checkpoint
         if step != last_saved_step:
             if is_main_process:
                 save_checkpoint(args.out, step, raw_model, optimizer, scaler, cfg)
-                print(f"Eğitim tamamlandı. Son checkpoint alındı: step {step} -> {args.out}/last.pt")
+                print(f"Training finished. Final checkpoint saved: step {step} -> {args.out}/last.pt")
             if dist.is_initialized():
                 dist.barrier()
         elif is_main_process and step == start_step:
-            print(f"Yapılacak adım yok (step {step} >= total_steps). --total-steps ile artır.")
+            print(f"Nothing to do (step {step} >= total_steps). Raise it with --total-steps.")
         elif is_main_process:
-            print(f"Son checkpoint zaten güncel: step {step} -> {args.out}/last.pt")
+            print(f"Final checkpoint already up to date: step {step} -> {args.out}/last.pt")
     finally:
         cleanup_ddp()
 
