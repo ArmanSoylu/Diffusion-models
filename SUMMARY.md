@@ -1,6 +1,6 @@
 # Diffusion Project: Summary
 
-Last updated: December 10, 2026 · Status: **toy stage done**, MNIST code done and checked, MNIST training next.
+Last updated: December 28, 2026 · Status: **toy and MNIST stages done**, CIFAR-10 next.
 
 ---
 
@@ -17,8 +17,8 @@ That's why the project follows one rule: **each stage adds exactly one new diffi
 |---|---|---|---|
 | Kaggle chain | DDP + fp16 + checkpoint/resume (`train.py`) | infrastructure | tested; now trains the real U-Net |
 | **Toy** | 2D two moons, DDPM + CFG (`toy.py`) | the algorithm | **done** |
-| **MNIST** | same algorithm + U-Net, 1×32×32 images | network architecture | **code done, checks pass**; training next |
-| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | config ready |
+| **MNIST** | same algorithm + U-Net, 1×32×32 images | network architecture | **done** (results in 7.8) |
+| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | config ready, next |
 | Write-up + site | trajectories, γ slider | presentation | — |
 
 Dropped from the plan: Tiny ImageNet, the TPU/JAX port. Deferred: flow matching, latent diffusion.
@@ -307,7 +307,7 @@ The training chain was also run end to end on CPU with `configs/smoke.yaml` (0.6
 - **Two processes (DDP, gloo):** each gets 64 of the 128 images per step; with `--max-hours 0.0003` both stop together at the first check (step 50), save and exit with code 0.
 - **`sample.py`** writes all three figures from the resumed checkpoint.
 
-After only 400 steps some smoke-model samples come out completely white, black or on a gray background, even at γ = 0. A small bias in the predicted noise adds up over 1000 reverse steps and shifts the brightness. A trained model shouldn't do this. If the MNIST run still does, the standard fix is to clip the predicted clean image to [−1, 1] at every reverse step.
+After only 400 steps some smoke-model samples come out completely white, black or on a gray background, even at γ = 0. A small bias in the predicted noise adds up over 1000 reverse steps and shifts the brightness. The trained MNIST model doesn't do this: in its final sample grid the background is black in all 80 images. If it comes back on CIFAR-10, the standard fix is to clip the predicted clean image to [−1, 1] at every reverse step.
 
 ### 7.7 Speed
 
@@ -319,15 +319,57 @@ Measured on the laptop CPU (batch 128, one training step):
 | 64 ch, (1, 2, 2), 1 block/level | 4.44M | 1.43 | ~4 h |
 | **64 ch, (1, 2, 2), 2 blocks/level (MNIST config)** | **6.47M** | **2.01** | **~5.5 h** |
 
-Too slow for comfortable experimenting. The laptop's RTX 5070 Ti needs the CUDA build of PyTorch; the installed one is CPU-only.
+Too slow for comfortable experimenting, so the real run went to Kaggle. Measured there, on two T4 GPUs with fp16:
+
+| What | Time |
+|---|---|
+| One training step (batch 128, 64 per GPU) | 0.12 s, about 16× faster than the laptop CPU |
+| One sample grid (80 images, 1,000 reverse steps, γ = 3) | ~98 s |
+| Training, 10,000 steps with 5 sample grids | ~29 min |
+| Whole notebook, with checks and figures | ~36 min |
+
+Sampling is slow because every image needs 1,000 network calls, and twice that with guidance.
 
 ### 7.8 Results
 
-Training hasn't run yet. What to look for in `sample.py`'s figures, by analogy with the toy:
+Trained on Kaggle on December 28, 2026, on two T4 GPUs: 10,000 steps, no errors, 0.61 h of GPU quota for the whole notebook. All figures use the EMA weights.
 
-- **γ = 0:** random digits regardless of the column's label, possibly some malformed ones (the unconditional prediction gets only 10% of the training).
-- **γ = 1:** the requested digit, in varied handwriting.
-- **γ = 3–5:** bolder, more "typical" digits, less variety in style. This is the thinner moon from the toy, in image form.
+**Samples: ten per digit at γ = 3**
+
+![MNIST samples](plots/mnist_grid.png)
+
+By eye, all 100 images show the requested digit, with different slants, widths and stroke thickness inside each row. They aren't flawless: one "1" has a foot like an "L", and two of the 9s have a stray speck next to them.
+
+**Guidance sweep**
+
+![MNIST guidance sweep](plots/mnist_cfg.png)
+
+Each column starts from the same noise, so only γ changes from row to row.
+
+- **γ = 0:** the label is ignored, so the digits don't match their columns. Several aren't real digits at all. The model is unsure which digit it is drawing and mixes them, and this unconditional prediction got only 10% of the training.
+- **γ = 1:** every column shows its own digit.
+- **γ = 3 and 5:** the same digits with bolder strokes; the 0 is the clearest case. More guidance isn't always better: the top bar of the 5 is attached at γ = 1 and has come loose at γ = 5.
+
+This is the toy result in image form: γ = 0 ignores the label, γ = 1 follows it, larger values exaggerate it.
+
+**From noise to digit**
+
+![MNIST reverse process](plots/mnist_reverse.png)
+
+Until t = 500 there is almost nothing to see. By t = 250 every digit is readable, and the remaining steps only clean up. The schedule explains it: the share of the image's signal in x_t (`ᾱ_t`) is 0.08 at t = 500 and 0.52 at t = 250.
+
+**Loss**
+
+| Steps | Average loss |
+|---|---|
+| 1–1,000 | 0.087 |
+| 1,001–2,000 | 0.019 |
+| 4,001–5,000 | 0.018 |
+| 9,001–10,000 | 0.017 |
+
+Averages of the logged values (one batch every 100 steps). Almost all of the drop happens in the first 2,000 steps, and the digits are already readable in the step-2,000 sample grid. After that the loss is a poor guide to quality: single batches jump between 0.01 and 0.03 depending on which t values they draw. The sample grids say more.
+
+**What isn't measured yet:** "all 100 are correct" is a judgment by eye. A number would need a separate digit classifier run on a few thousand samples. For CIFAR-10 the plan is FID.
 
 ---
 
@@ -337,6 +379,7 @@ Training hasn't run yet. What to look for in `sample.py`'s figures, by analogy w
 |---|---|
 | `toy.py` | Toy DDPM + CFG: data, schedule, model, training, sampling, plots, checks |
 | `plots/toy_*.png` | The 8 toy plots in this document |
+| `plots/mnist_*.png` | The 3 MNIST figures in 7.8, made by `sample.py` |
 | `diffusion.py` | Schedule, forward process, loss, CFG sampler; shared by MNIST and CIFAR-10 |
 | `unet.py` | The U-Net (fixed draft, section 7.4) |
 | `data.py` | MNIST and CIFAR-10 loading and scaling |

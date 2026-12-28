@@ -2,7 +2,7 @@
 
 A class-conditional DDPM with classifier-free guidance, written in plain PyTorch and built in small phases: 2D toy data first, then MNIST, then CIFAR-10. The end goal is to show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
 
-**This is work in progress.** The toy model is done. The image pipeline (U-Net, training, sampling) passes its checks and is ready for the MNIST run.
+**This is work in progress.** The toy model and the MNIST model are done. CIFAR-10 is next, with the same code and a bigger config.
 
 ## Status
 
@@ -10,8 +10,8 @@ A class-conditional DDPM with classifier-free guidance, written in plain PyTorch
 |---|---|---|
 | 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works; now trains the real model (`configs/smoke.yaml`) |
 | 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
-| 2 | Class-conditional U-Net on MNIST, padded to 32×32 (`configs/mnist.yaml`) | Code done, all checks pass, training next |
-| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Config ready, not started |
+| 2 | Class-conditional U-Net on MNIST, padded to 32×32 (`configs/mnist.yaml`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
+| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Next; config ready |
 
 Each phase is verified on its own before the next one depends on it. MNIST and CIFAR-10 run the same code: only the config changes.
 
@@ -97,7 +97,21 @@ python toy.py             # loads run/toy_model.pt if present, otherwise trains
 python toy.py --retrain   # train from scratch
 ```
 
+## Phase 2: MNIST
+
+The same algorithm with a 6.5M-parameter U-Net, trained for 10,000 steps on two Kaggle T4 GPUs in about 29 minutes. Ten samples per digit at γ = 3:
+
+![MNIST samples](plots/mnist_grid.png)
+
+The guidance sweep behaves as in the toy. At γ = 0 the label is ignored and some shapes aren't real digits, at γ = 1 every column shows its own digit, and higher values make the strokes bolder. Each column starts from the same noise.
+
+![MNIST guidance sweep](plots/mnist_cfg.png)
+
+The digits take shape between t = 500 and t = 250; the remaining steps remove the leftover noise.
+
+![MNIST reverse process](plots/mnist_reverse.png)
+
 ## Next steps
 
-1. Train on MNIST, make the sample grids and the guidance sweep
-2. Train on CIFAR-10 on Kaggle, report FID
+1. Train on CIFAR-10 on Kaggle, report FID
+2. Show the sampling process as a live demo
