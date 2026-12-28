@@ -1,6 +1,6 @@
 # Diffusion Project: Summary
 
-Last updated: December 10, 2026 · Status: **toy stage done**, MNIST next.
+Last updated: December 10, 2026 · Status: **toy stage done**, MNIST code done and checked, MNIST training next.
 
 ---
 
@@ -15,10 +15,10 @@ That's why the project follows one rule: **each stage adds exactly one new diffi
 
 | Stage | What | New difficulty | Status |
 |---|---|---|---|
-| Kaggle chain | DDP + fp16 + checkpoint/resume (`train.py`) | infrastructure | tested (with a dummy model) |
+| Kaggle chain | DDP + fp16 + checkpoint/resume (`train.py`) | infrastructure | tested; now trains the real U-Net |
 | **Toy** | 2D two moons, DDPM + CFG (`toy.py`) | the algorithm | **done** |
-| MNIST | same algorithm + small UNet | network architecture | next |
-| CIFAR-10 / AFHQ 64 px | long training runs on Kaggle | scale | — |
+| **MNIST** | same algorithm + U-Net, 1×32×32 images | network architecture | **code done, checks pass**; training next |
+| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | config ready |
 | Write-up + site | trajectories, γ slider | presentation | — |
 
 Dropped from the plan: Tiny ImageNet, the TPU/JAX port. Deferred: flow matching, latent diffusion.
@@ -26,6 +26,8 @@ Dropped from the plan: Tiny ImageNet, the TPU/JAX port. Deferred: flow matching,
 ---
 
 ## 2. Running it
+
+Toy:
 
 ```
 py toy.py             # loads run/toy_model.pt if it exists (~25 s)
@@ -35,6 +37,15 @@ py toy.py --retrain   # trains from scratch (~5-6 min on CPU)
 - **Plots:** `plots/toy_01 … toy_08.png`
 - **Model:** `run/toy_model.pt` (not in git)
 - **Checks:** the script runs a check after each step and prints `[OK]` / `[FAIL]`. Currently **9/9 OK**.
+
+Images (MNIST now, CIFAR-10 later; only the config differs):
+
+```
+py checks.py                                                   # pre-flight checks, ~30 s
+py train.py --config configs/smoke.yaml --out run/smoke        # tiny model, tests the training chain
+py train.py --config configs/mnist.yaml --out run/mnist        # the real run
+py sample.py --ckpt run/mnist/last.pt                          # figures in plots/
+```
 
 ---
 
@@ -147,7 +158,7 @@ Without z, all 2000 samples collapse to almost a single point at the top of the 
 
 ---
 
-## 5. Fixes to the first draft (commit `ea00c2b`)
+## 5. Fixes to the toy draft (commit `ea00c2b`)
 
 | Line | Problem | Effect | Fix |
 |---|---|---|---|
@@ -180,21 +191,143 @@ Added: `train`, `sample` (with CFG), `cfg_metrics`, the plotting functions, and 
 
 ---
 
-## 7. Next: MNIST
+## 7. MNIST stage
 
-- **Laptop GPU:** the installed torch is the CPU build. The RTX 5070 Ti needs a CUDA build of PyTorch (cu128 or newer for Blackwell cards).
-- **Carried over from the toy unchanged:** `make_schedule`, `q_sample`, `TimeEmbedding`, the training-loop logic, and `sample` with CFG.
-- **What changes:** the data (MNIST, scaled to [−1, 1]) and the model (a small UNet).
-- **Known bugs in `unet.py`** (from the earlier architecture review):
-  - the time embedding is never multiplied by t, and `time_emb(x)` is called,
-  - the residual connection is written as `h + f(h)`,
-  - attention never applies its scale,
-  - only 1 downsample happens with [1,2,2,2],
-  - skip resolutions don't match,
-  - `out_channels` is overwritten by the loop variable.
+The algorithm doesn't change: same schedule, same loss, same CFG sampler as the toy. What changes is the data (images instead of 2D points) and the network (a U-Net instead of an MLP). The code is now split so that CIFAR-10 is only a different config file.
 
-  The `TimeEmbedding` fixed in the toy can replace the one in `unet.py` directly.
-- **First tests:** the same checks for the UNet: "does a different t give a different output?" and "is the output shape the same as the input?"
+### 7.1 Where the toy code went
+
+| In `toy.py` | Now | What changed |
+|---|---|---|
+| `make_schedule` | `diffusion.Schedule` | Same numbers; a small class so the three tensors travel together and can move to the GPU in one call |
+| `q_sample` | `diffusion.q_sample` | `ᾱ` is reshaped from `(B,)` to `(B, 1, 1, 1)` for images, `(B, 1)` for points, so one function handles both |
+| loss inside `train` | `diffusion.diffusion_loss` | Same: random t, noise, 10% label dropout, MSE |
+| `sample` | `diffusion.sample` | Same formula. At γ = 0 or γ = 1 only one of the two predictions is needed, so it runs one forward pass instead of two |
+| `TimeEmbedding` | `unet.SinusoidalPositionEmbeddings` | Identical code |
+| `make_data` | `data.py` | MNIST / CIFAR-10 instead of moons |
+| `ToyModel` | `unet.UNet` | The new part (7.3) |
+
+### 7.2 Data: why 32×32 and why [−1, 1]
+
+- **Padding 28 → 32.** Each downsample halves the resolution: 28 → 14 → 7 → 3.5. The third one doesn't work. Padding 2 black pixels on every side gives 32 → 16 → 8 → 4, and 32×32 is also the CIFAR-10 size, so one U-Net layout serves both. The padding is black, like the MNIST background, so the model just learns "the border is always black".
+- **Scaling to [−1, 1].** The same reason the moons were standardized: the data should be on the scale of the noise, which has std 1. Pixels 0–255 are mapped with `x / 127.5 − 1`.
+- **Kept in memory as uint8.** All of MNIST is 60,000 × 32 × 32 bytes ≈ 61 MB. Conversion to float happens per batch. There are no DataLoader worker processes: they are slow to start on Windows, and there is nothing to load from disk anyway.
+- **Flips:** CIFAR-10 images get random horizontal flips (a mirrored cat is still a cat). MNIST doesn't (a mirrored 3 is not a 3).
+
+### 7.3 The U-Net
+
+MNIST config: 64 base channels, multipliers (1, 2, 2), 2 residual blocks per level, attention at 8×8. 6.47M parameters.
+
+```
+x_t (1×32×32) ─ init_conv ─► 64×32×32 ·························· skip
+level 0, 32×32:  Res 64,  Res 64 ······························· 2 skips
+                 Downsample ─► 16×16 ···························· skip
+level 1, 16×16:  Res 128, Res 128 ······························ 2 skips
+                 Downsample ─► 8×8 ······························ skip
+level 2, 8×8:    Res+Attn 128, Res+Attn 128 ···················· 2 skips
+middle, 8×8:     Res ─ Attn ─ Res
+up path:         3 blocks per level; each one concatenates one skip of the same resolution;
+                 Upsample at the end of levels 2 and 1
+output:          GroupNorm ─ SiLU ─ conv ─► ε̂ (1×32×32)
+
+condition:  t ─► sin/cos ─► MLP ─┐
+                                (+) ─► every ResBlock
+            y ─► embedding ──────┘     (11 rows: digits 0–9 + NULL)
+```
+
+What each part is for:
+
+- **Residual block.** Two 3×3 convolutions; the condition (t + y) goes through a small linear layer and is added between them as one number per channel. The output is `x + f(x)`: the block only learns a correction to its input, and the gradient can flow through the `x` shortcut. That is what makes a deep stack trainable.
+- **Down path, up path, skips.** The down path shrinks the image and widens the channels: it sees more of the digit at once but loses fine detail. The up path grows it back. The skips hand the up path the details that were lost, taken at the same resolution. Every block of the down path saves its output, so there are 9 skips and 9 up blocks, each using one.
+- **Upsampling: nearest + conv.** A transposed convolution's kernels overlap unevenly, which leaves a faint checkerboard pattern in generated images. Copying each pixel to 2×2 and then convolving avoids it.
+- **Attention only at 8×8.** Attention compares every pixel with every other one: at 8×8 that is 64² ≈ 4,000 pairs, at 32×32 it would be 1024² ≈ 1,000,000. At 8×8 it lets distant parts of a digit coordinate, e.g. the two loops of an 8. Convolutions alone only see their neighborhood.
+- **GroupNorm, not BatchNorm.** See check question 6 above: every example in a batch has a different t.
+- **Zero initialization.** The last convolution of every residual block, the attention output and the final convolution start at zero. The untrained network is an identity map with an output of exactly 0, so the first loss is exactly `Var(ε) = 1` (checked) and nothing explodes in the first steps.
+- **Dropout 0.1** inside the residual blocks: some regularization, since MNIST has only 60,000 images.
+- **Everything comes from the config.** `image_size`, `in_channels`, `model_channels`, `channel_mult`, `num_res_blocks`, `attention_res`, `dropout`. The CIFAR-10 config uses the same class with 128 channels, (1, 2, 2, 2) and attention at 16 and 8: 37.07M parameters.
+
+### 7.4 Fixes to the `unet.py` draft (commit `0c6e618`)
+
+| Line | Problem | Effect | Fix |
+|---|---|---|---|
+| 3 | `import torch as nn` | crash: `nn.Module` doesn't exist | `import torch.nn as nn` |
+| 5–7 | unused imports, two from `transformers` | importing the file took over 2 minutes | removed |
+| 24–30 | the frequencies were computed but never multiplied by t | fatal logic error: the embedding was the same for every t, so the model was blind to the noise level (check question 4) | `t · freqs`, then sin/cos; same code as the toy's `TimeEmbedding` |
+| 45 | `Linear(in_channels, out_channels)` applied to the condition | crash: the condition has `time_emb_dim` features | `Linear(time_emb_dim, out_channels)` |
+| 55–57 | `block2` normalized and convolved `in_channels`, but its input has `out_channels` | crash whenever the two differ | `GroupNorm(32, out_channels)`, `Conv(out, out)` |
+| 68 | `h + self.res_conv(h)`: the shortcut started from h, not from the block's input x | when the channels match, silent: the block computes `2h` and x is lost; when they differ, crash | `h + self.res_conv(x)` |
+| 84 | `chunk(qkv, 3, dim=-1)` split the width axis | crash: q, k, v came out with the wrong shapes | `dim=1`, the channel axis |
+| 92–93 | `scale` computed but never used | silent: large logits saturate softmax, and can overflow in fp16 | `q * scale` before the matmul |
+| 128 | `Embedding(num_classes, …)`: no NULL row | crash as soon as labels are dropped for CFG | `num_classes + 1`, NULL = last row |
+| 135 | `current_res = 32` hardcoded | attention placed at the wrong resolutions for any other size | `image_size` argument |
+| 148 | `is_last = (mult == channel_mult[-1])` compared **values** | silent: with (1, 2, 2, 2) every 2 counted as "last", so only one downsample happened | compare the level index |
+| 150–156, 212 | skip saved after the downsample, one block per level | crash: the up path concatenated tensors of different resolutions | a skip after every block, `num_res_blocks + 1` up blocks per level |
+| 182 | `ConvTranspose2d` upsampling | checkerboard artifacts | nearest + conv |
+| 186 | `in_ch = out_channels`: typo for `in_channels` | crash: the up path's input channels were never updated | the channel count is tracked in one variable |
+| 189–192 | `out_channels` was overwritten by the loop (128) | crash or wrong output: 128 channels instead of 3 | `out_channels` defaults to `in_channels` and isn't reused |
+| 197 | `self.time_emb(x)` | crash: the image was fed into the time embedding | `self.time_emb(time)` |
+| 206–229 | each block's parts picked with `isinstance` checks | worked, but fragile and long | `EmbedSequential`: runs the layers in order and passes the condition only to residual blocks |
+
+Added: `num_res_blocks` (2 per level), dropout, zero initialization, the `null_class` attribute the sampler uses.
+
+**Same lesson as the toy:** the worst bugs here were silent. Without the multiplication by t the model would have trained and produced a loss curve, just a bad one, and nothing would have said why. The check "different t → different output" catches it.
+
+### 7.5 What `train.py` gained
+
+`DummyModel` and the random data are gone; the loop now trains the U-Net on real images.
+
+| Addition | Why |
+|---|---|
+| **EMA weights** (decay 0.999 for MNIST, 0.9999 for CIFAR) | The weights jitter from step to step with noisy gradients. A running average of them is smoother and gives cleaner samples. Samples and figures always use the EMA copy. Early on the decay is lower, so the average doesn't stay stuck on the random initial weights. |
+| **Learning-rate warmup** (500 steps) | In the first steps Adam's statistics are still empty and the weights random; a full learning rate can throw the model somewhere bad. It ramps up from 0. |
+| **Constant learning rate** after warmup | The toy used cosine decay so the last steps would fine-tune. Here the EMA does that job, and a constant rate means a run can simply be continued for more steps. |
+| **Gradient clipping** at norm 1.0 | Caps a rare huge gradient. With fp16 the gradients are unscaled first, so the real norm is clipped. |
+| **Loss in fp32** | The model may run in fp16; the squared errors are computed in fp32. |
+| **Sample grid** every 2,000 steps | One row per digit at γ = 3, from the same starting noise every time, so the grids show progress. |
+| **EMA in the checkpoint** | Resume restores the average too. |
+
+### 7.6 Checks (`checks.py`): 19/19 OK
+
+| Group | What it verifies |
+|---|---|
+| Data | 60,000 × 1 × 32 × 32 uint8; labels 0–9; scaled into [−1, 1]; the padding is black |
+| Schedule | `ᾱ_999 = 4.04e-5`; at t = 999 the noisy images have std 1.000 |
+| Shapes | output shape = input shape for the smoke, MNIST and CIFAR-10 configs; CIFAR-10 has 37.07M parameters |
+| Zero init | the untrained model outputs exactly 0; first loss 1.005 |
+| Learning | fitting one fixed batch: loss 1.012 → 0.005 in 60 steps |
+| Sensitivity | a different t, a different label and the NULL label each change the output |
+| Sampler | γ = 0, 1, 3 give the right shape, finite values and the requested snapshots |
+
+The sensitivity checks run **after** the fitting steps. Because of the zero initialization, an untrained model outputs 0 whatever its input, so the check would fail on a perfectly correct model.
+
+The training chain was also run end to end on CPU with `configs/smoke.yaml` (0.65M parameters):
+
+- **Fresh run, 300 steps:** a missing `--resume` file gives a warning and a fresh start; loss 0.15 at step 50 → 0.02 at step 300; checkpoints at 100 and 200, final at 300, with `prev.pt` rotation; final sample grid written.
+- **Resume, 300 → 400:** loads model, EMA and optimizer from the first run's `last.pt` and continues from step 300.
+- **Two processes (DDP, gloo):** each gets 64 of the 128 images per step; with `--max-hours 0.0003` both stop together at the first check (step 50), save and exit with code 0.
+- **`sample.py`** writes all three figures from the resumed checkpoint.
+
+After only 400 steps some smoke-model samples come out completely white, black or on a gray background, even at γ = 0. A small bias in the predicted noise adds up over 1000 reverse steps and shifts the brightness. A trained model shouldn't do this. If the MNIST run still does, the standard fix is to clip the predicted clean image to [−1, 1] at every reverse step.
+
+### 7.7 Speed
+
+Measured on the laptop CPU (batch 128, one training step):
+
+| Config | Parameters | s/step | 10,000 steps |
+|---|---|---|---|
+| 32 ch, (1, 2, 2), 1 block/level | 1.11M | 0.74 | ~2 h |
+| 64 ch, (1, 2, 2), 1 block/level | 4.44M | 1.43 | ~4 h |
+| **64 ch, (1, 2, 2), 2 blocks/level (MNIST config)** | **6.47M** | **2.01** | **~5.5 h** |
+
+Too slow for comfortable experimenting. The laptop's RTX 5070 Ti needs the CUDA build of PyTorch; the installed one is CPU-only.
+
+### 7.8 Results
+
+Training hasn't run yet. What to look for in `sample.py`'s figures, by analogy with the toy:
+
+- **γ = 0:** random digits regardless of the column's label, possibly some malformed ones (the unconditional prediction gets only 10% of the training).
+- **γ = 1:** the requested digit, in varied handwriting.
+- **γ = 3–5:** bolder, more "typical" digits, less variety in style. This is the thinner moon from the toy, in image form.
 
 ---
 
@@ -203,8 +336,16 @@ Added: `train`, `sample` (with CFG), `cfg_metrics`, the plotting functions, and 
 | File | What |
 |---|---|
 | `toy.py` | Toy DDPM + CFG: data, schedule, model, training, sampling, plots, checks |
-| `plots/toy_*.png` | The 8 plots in this document |
-| `run/toy_model.pt` | Trained toy model (not in git; regenerate with `py toy.py --retrain`) |
-| `train.py`, `configs/` | Kaggle training infrastructure (DDP, fp16, checkpoint chain) |
-| `unet.py` | UNet draft, to be fixed in the MNIST stage |
-| `requirements.txt` | Dependencies (matplotlib and scikit-learn added for the toy) |
+| `plots/toy_*.png` | The 8 toy plots in this document |
+| `diffusion.py` | Schedule, forward process, loss, CFG sampler; shared by MNIST and CIFAR-10 |
+| `unet.py` | The U-Net (fixed draft, section 7.4) |
+| `data.py` | MNIST and CIFAR-10 loading and scaling |
+| `train.py` | Training loop: DDP, fp16, EMA, checkpoints, resume, time budget, sample grids |
+| `sample.py` | Figures from a checkpoint: per-class grid, guidance sweep, reverse process |
+| `checks.py` | Pre-flight checks for the image pipeline |
+| `configs/smoke.yaml` | Tiny model, 300 steps: tests the training chain on CPU |
+| `configs/mnist.yaml` | MNIST run, 6.47M parameters |
+| `configs/cifar10.yaml` | CIFAR-10 run on Kaggle, 37.07M parameters |
+| `notebooks/mnist/train_mnist.ipynb` | Kaggle notebook: clone, checks, `torchrun` training on 2× T4, figures |
+| `run/`, `data/` | Checkpoints and downloaded datasets (not in git) |
+| `requirements.txt` | Dependencies |

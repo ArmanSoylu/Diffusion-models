@@ -5,6 +5,7 @@ pyyaml>=6.0
 tqdm
 wandb
 
-# toy.py (local)
+# figures: sample.py and toy.py
 matplotlib
+# toy.py only (moons data, nearest-neighbor metrics)
 scikit-learn

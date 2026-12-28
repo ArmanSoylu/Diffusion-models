@@ -1,16 +1,21 @@
 import os
+import copy
+import datetime
 import json
 import time
 import argparse
 import yaml
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, TensorDataset
 from torch.utils.data.distributed import DistributedSampler
+from torchvision.utils import save_image
+
+from data import DATASETS, load_dataset, to_model_range, to_image_range
+from diffusion import Schedule, diffusion_loss, sample
+from unet import UNet
 
 
 # -----------------------------------------------------------------------------
@@ -32,13 +37,19 @@ def setup_ddp():
         # no NCCL on Windows / CPU
         device = torch.device("cpu")
         backend = "gloo"
-    dist.init_process_group(backend=backend)
+    # rank 1 waits at a barrier while rank 0 draws a sample grid; the default 10-minute timeout could cut that off
+    dist.init_process_group(backend=backend, timeout=datetime.timedelta(minutes=30))
     return dist.get_rank(), dist.get_world_size(), device
 
 
 def cleanup_ddp():
     if dist.is_initialized():
         dist.destroy_process_group()
+
+
+def barrier():
+    if dist.is_initialized():
+        dist.barrier()
 
 
 def any_rank(flag, device):
@@ -51,36 +62,77 @@ def any_rank(flag, device):
 
 
 # -----------------------------------------------------------------------------
-# 2. TEST MODEL AND DATASET
+# 2. MODEL, DATA, EMA
 # -----------------------------------------------------------------------------
 
-class DummyModel(nn.Module):
-    def __init__(self, dim=128, hidden=256):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, dim),
-        )
+def build_model(cfg):
+    channels, num_classes, _ = DATASETS[cfg["dataset"]]
+    m = cfg["model"]
+    return UNet(
+        image_size=32,
+        in_channels=channels,
+        model_channels=m["model_channels"],
+        num_classes=num_classes,
+        channel_mult=tuple(m["channel_mult"]),
+        num_res_blocks=m["num_res_blocks"],
+        attention_res=tuple(m["attention_res"]),
+        dropout=m["dropout"],
+        num_heads=m.get("num_heads", 4),
+    )
 
-    def forward(self, x):
-        return self.net(x)
+
+def build_schedule(cfg, device):
+    d = cfg["diffusion"]
+    return Schedule(d["num_steps"], d["beta_start"], d["beta_end"], device=device)
 
 
-def get_dummy_dataloader(per_gpu_batch, world_size, rank, seed):
-    # Fixed seed: every rank builds the same data, the sampler splits it
-    g = torch.Generator().manual_seed(seed)
-    dataset = TensorDataset(torch.randn(10_000, 128, generator=g))
-    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
+class EMA:
+    """Exponential moving average of the weights. Samples come from the EMA copy: the raw weights jitter from
+    step to step with the noisy gradients, the average is smoother and gives cleaner images."""
+
+    def __init__(self, model, decay):
+        self.decay = decay
+        self.model = copy.deepcopy(model).eval().requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model, step):
+        # warmup: early on, a decay of 0.9999 would keep the EMA stuck near the random initial weights
+        decay = min(self.decay, (1 + step) / (10 + step))
+        for e, p in zip(self.model.parameters(), model.parameters()):
+            e.lerp_(p, 1 - decay)  # e = decay * e + (1 - decay) * p
+
+
+def get_dataloader(cfg, per_gpu_batch, world_size, rank, is_main_process):
+    # rank 0 downloads first; the others wait, so two processes never write the same files
+    if is_main_process:
+        x, y = load_dataset(cfg["dataset"], cfg["data_root"])
+    barrier()
+    if not is_main_process:
+        x, y = load_dataset(cfg["dataset"], cfg["data_root"])
+    dataset = TensorDataset(x, y)
+    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True,
+                                 seed=cfg.get("seed", 0), drop_last=True)
     loader = DataLoader(dataset, batch_size=per_gpu_batch, sampler=sampler, drop_last=True)
     return loader, sampler
+
+
+def save_sample_grid(ema_model, cfg, sched, device, path, per_class=8):
+    # one row per class, made with the EMA weights
+    _, num_classes, _ = DATASETS[cfg["dataset"]]
+    labels = torch.arange(num_classes, device=device).repeat_interleave(per_class)
+    shape = (DATASETS[cfg["dataset"]][0], 32, 32)
+    g = torch.Generator(device=device).manual_seed(0)  # same noise every time: grids are comparable over training
+    # fp16 on GPU: a progress grid doesn't need full precision, and it is ~2x faster on a T4
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+        x, _ = sample(ema_model, labels, cfg.get("sample_gamma", 3.0), sched, shape, generator=g)
+    save_image(to_image_range(x), path, nrow=per_class, padding=1)
 
 
 # -----------------------------------------------------------------------------
 # 3. CHECKPOINT
 # -----------------------------------------------------------------------------
 
-def save_checkpoint(out_dir, step, model, optimizer, scaler, cfg):
+def save_checkpoint(out_dir, step, model, ema, optimizer, scaler, cfg):
     # Called by rank 0 only. Write to .tmp first, then rename, so no half-written file is left behind.
     # Rotation: last.pt -> prev.pt, so at most 2 checkpoints on disk.
     last = os.path.join(out_dir, "last.pt")
@@ -88,6 +140,7 @@ def save_checkpoint(out_dir, step, model, optimizer, scaler, cfg):
     torch.save({
         "step": step,
         "model_state": model.state_dict(),
+        "ema_state": ema.model.state_dict(),
         "optimizer_state": optimizer.state_dict(),
         "scaler_state": scaler.state_dict(),
         "config": cfg,
@@ -113,8 +166,8 @@ def find_resume_path(args, verbose):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, default="configs/dummy_config.yaml")
-    parser.add_argument("--out", type=str, default="run")
+    parser.add_argument("--config", type=str, default="configs/mnist.yaml")
+    parser.add_argument("--out", type=str, default="run/mnist")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--max-hours", type=float, default=10.5)
     parser.add_argument("--total-steps", type=int, default=None, help="overrides total_steps from the config")
@@ -126,28 +179,33 @@ def main():
         cfg["total_steps"] = args.total_steps
 
     rank, world_size, device = setup_ddp()
-    is_main_process = rank == 0  # only rank 0 writes: checkpoint, log
+    is_main_process = rank == 0  # only rank 0 writes: checkpoint, EMA, sample grids, log
 
     try:
         global_batch = cfg["batch_size"]
         assert global_batch % world_size == 0, f"batch_size {global_batch} does not split evenly across {world_size} GPUs"
         per_gpu_batch = global_batch // world_size
         total_steps = cfg["total_steps"]
-        log_every = cfg.get("log_every", 50)
-        ckpt_every = cfg.get("ckpt_every", 100)
-        seed = cfg.get("seed", 0)
+        log_every = cfg.get("log_every", 100)
+        ckpt_every = cfg.get("ckpt_every", 1000)
+        sample_every = cfg.get("sample_every", 0)  # 0: only at the end
+        flip = DATASETS[cfg["dataset"]][2]
 
         if is_main_process:
-            os.makedirs(args.out, exist_ok=True)
-            print(f"starting the training... world_size={world_size} device={device.type} "
+            os.makedirs(os.path.join(args.out, "samples"), exist_ok=True)
+            print(f"starting the training... dataset={cfg['dataset']} world_size={world_size} device={device.type} "
                   f"batch={global_batch} ({per_gpu_batch}/GPU) max={args.max_hours} h")
 
-        torch.manual_seed(seed)
+        torch.manual_seed(cfg.get("seed", 0))
         use_amp = device.type == "cuda"  # T4: fp16 + GradScaler; disabled on CPU
 
-        model = DummyModel().to(device)
-        optimizer = optim.AdamW(model.parameters(), lr=cfg.get("lr", 1e-3))
+        model = build_model(cfg).to(device)
+        sched = build_schedule(cfg, device)
+        optimizer = optim.AdamW(model.parameters(), lr=cfg["lr"])
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        ema = EMA(model, cfg["ema_decay"]) if is_main_process else None
+        if is_main_process:
+            print(f"model: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters")
 
         # RESUME (load into the plain model, before wrapping it in DDP)
         start_step = 0
@@ -158,6 +216,8 @@ def main():
             optimizer.load_state_dict(ckpt["optimizer_state"])
             if ckpt["scaler_state"]:  # the scaler is disabled on CPU runs, so its state is empty
                 scaler.load_state_dict(ckpt["scaler_state"])
+            if ema is not None:
+                ema.model.load_state_dict(ckpt["ema_state"])
             start_step = ckpt["step"]
             if is_main_process:
                 print(f"=> loaded checkpoint '{resume_path}' (step {start_step})")
@@ -166,7 +226,7 @@ def main():
             model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None)
         raw_model = model.module if isinstance(model, DDP) else model
 
-        dataloader, sampler = get_dummy_dataloader(per_gpu_batch, world_size, rank, seed)
+        dataloader, sampler = get_dataloader(cfg, per_gpu_batch, world_size, rank, is_main_process)
 
         # Timeout protection
         start_time = time.time()
@@ -175,39 +235,56 @@ def main():
         last_saved_step = start_step
         epoch = step // len(dataloader)
         t_log, step_log = time.time(), step
+        model.train()
 
         while step < total_steps:
             sampler.set_epoch(epoch)
-            for (batch,) in dataloader:
-                batch = batch.to(device, non_blocking=True)
+            for x, y in dataloader:
+                x = to_model_range(x.to(device, non_blocking=True), flip=flip)
+                y = y.to(device, non_blocking=True)
+
+                # linear warmup: full learning rate after warmup_steps
+                lr = cfg["lr"] * min(1.0, (step + 1) / max(1, cfg.get("warmup_steps", 0)))
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                    output = model(batch)
-                loss = F.mse_loss(output.float(), batch)  # dummy loss, computed in fp32
+                    loss = diffusion_loss(model, x, y, sched, cfg["diffusion"]["p_uncond"], raw_model.null_class)
 
                 scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)  # clip the real gradients, not the scaled ones
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.get("grad_clip", 1.0))
                 scaler.step(optimizer)
                 scaler.update()
                 step += 1
+                if ema is not None:
+                    ema.update(raw_model, step)
 
                 if step % log_every == 0 or step == total_steps:
                     if is_main_process:
                         it_s = (step - step_log) / (time.time() - t_log)
                         elapsed = time.time() - start_time
-                        print(f"Step: {step}/{total_steps} | Loss: {loss.item():.4f} | "
+                        print(f"Step: {step}/{total_steps} | Loss: {loss.item():.4f} | lr {lr:.2e} | "
                               f"{it_s:.2f} it/s | Time passed: {elapsed:.1f}s", flush=True)
                         with open(os.path.join(args.out, "log.jsonl"), "a") as f:
-                            f.write(json.dumps({"step": step, "loss": loss.item(), "it_s": it_s}) + "\n")
+                            f.write(json.dumps({"step": step, "loss": loss.item(), "lr": lr, "it_s": it_s}) + "\n")
                     t_log, step_log = time.time(), step
+
+                if sample_every and step % sample_every == 0 and step < total_steps:
+                    if is_main_process:
+                        save_sample_grid(ema.model, cfg, sched, device,
+                                         os.path.join(args.out, "samples", f"step_{step:07d}.png"))
+                        print(f"sample grid saved: step {step}", flush=True)
+                    barrier()
+                    t_log, step_log = time.time(), step  # sampling time is not training speed
 
                 if step % ckpt_every == 0 and step < total_steps:
                     if is_main_process:
-                        save_checkpoint(args.out, step, raw_model, optimizer, scaler, cfg)
+                        save_checkpoint(args.out, step, raw_model, ema, optimizer, scaler, cfg)
                         print(f"checkpoint saved: step {step}", flush=True)
                     last_saved_step = step
-                    if dist.is_initialized():
-                        dist.barrier()
+                    barrier()
 
                 # 12-hour session limit: all ranks stop together
                 if step % log_every == 0 and any_rank(time.time() - start_time > max_seconds, device):
@@ -220,13 +297,14 @@ def main():
                     break
             epoch += 1
 
-        # Training finished (or time ran out): final checkpoint
+        # Training finished (or time ran out): final checkpoint and sample grid
         if step != last_saved_step:
             if is_main_process:
-                save_checkpoint(args.out, step, raw_model, optimizer, scaler, cfg)
+                save_checkpoint(args.out, step, raw_model, ema, optimizer, scaler, cfg)
+                save_sample_grid(ema.model, cfg, sched, device,
+                                 os.path.join(args.out, "samples", f"step_{step:07d}.png"))
                 print(f"Training finished. Final checkpoint saved: step {step} -> {args.out}/last.pt")
-            if dist.is_initialized():
-                dist.barrier()
+            barrier()
         elif is_main_process and step == start_step:
             print(f"Nothing to do (step {step} >= total_steps). Raise it with --total-steps.")
         elif is_main_process:

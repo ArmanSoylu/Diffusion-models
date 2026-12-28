@@ -1,0 +1,26 @@
+# Phase 2: class-conditional DDPM + CFG on MNIST (padded to 32x32). ~6.5M parameters.
+# Same U-Net layout as CIFAR-10, smaller: one channel in and out, 64 base channels, three levels.
+dataset: mnist
+data_root: data
+model:
+  model_channels: 64
+  channel_mult: [1, 2, 2]     # 32x32 -> 16x16 -> 8x8
+  num_res_blocks: 2
+  attention_res: [8]
+  dropout: 0.1
+diffusion:
+  num_steps: 1000
+  beta_start: 1.0e-4
+  beta_end: 0.02
+  p_uncond: 0.1
+batch_size: 128        # global; per GPU = batch_size / world_size
+total_steps: 10000
+lr: 2.0e-4
+warmup_steps: 500
+grad_clip: 1.0
+ema_decay: 0.999       # short run: 0.9999 would average over more steps than the run has
+log_every: 100
+ckpt_every: 1000
+sample_every: 2000
+sample_gamma: 3.0
+seed: 0

@@ -1,7 +1,0 @@
-# Stage 0 smoke test: DDP + fp16 + checkpoint/resume chain
-batch_size: 128   # global; per GPU = batch_size / world_size
-total_steps: 300
-log_every: 50
-ckpt_every: 100
-lr: 1.0e-3
-seed: 0

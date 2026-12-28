@@ -1,0 +1,26 @@
+# Smoke test for the training chain (DDP, checkpoint, resume, time budget): MNIST with a tiny U-Net.
+# Fast enough for CPU. Not meant to produce good samples.
+dataset: mnist
+data_root: data
+model:
+  model_channels: 32
+  channel_mult: [1, 2]
+  num_res_blocks: 1
+  attention_res: []
+  dropout: 0.0
+diffusion:
+  num_steps: 1000
+  beta_start: 1.0e-4
+  beta_end: 0.02
+  p_uncond: 0.1
+batch_size: 128        # global; per GPU = batch_size / world_size
+total_steps: 300
+lr: 1.0e-3
+warmup_steps: 100
+grad_clip: 1.0
+ema_decay: 0.999
+log_every: 50
+ckpt_every: 100
+sample_every: 0        # only the final grid
+sample_gamma: 3.0
+seed: 0

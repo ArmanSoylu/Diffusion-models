@@ -1,47 +1,82 @@
 # Diffusion models from scratch
 
-A class-conditional DDPM written in plain PyTorch, built in small phases. The goal is to train it on CIFAR-10 and show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
+A class-conditional DDPM with classifier-free guidance, written in plain PyTorch and built in small phases: 2D toy data first, then MNIST, then CIFAR-10. The end goal is to show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
 
-**This is work in progress.** The training scaffold and the 2D toy model work. The U-Net is still a draft.
+**This is work in progress.** The toy model is done. The image pipeline (U-Net, training, sampling) passes its checks and is ready for the MNIST run.
 
 ## Status
 
 | Phase | What | State |
 |---|---|---|
-| 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works, exercised with a dummy model and random data |
-| 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done: trained on two moons, guidance works as expected (see below and [`SUMMARY.md`](SUMMARY.md)) |
-| 2 | Class-conditional U-Net for 32×32 images (`unet.py`) | Draft, not runnable yet |
-| 3 | Training on CIFAR-10, sampling, FID | Not started |
+| 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works; now trains the real model (`configs/smoke.yaml`) |
+| 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
+| 2 | Class-conditional U-Net on MNIST, padded to 32×32 (`configs/mnist.yaml`) | Code done, all checks pass, training next |
+| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Config ready, not started |
 
-Each phase is meant to be verified on its own before the next one depends on it.
+Each phase is verified on its own before the next one depends on it. MNIST and CIFAR-10 run the same code: only the config changes.
 
-## Phase 0: the training scaffold
-
-`train.py` is the loop the real model will be dropped into. It was written first because the training target is Kaggle GPU sessions (T4, 12-hour limit), where a run has to survive being cut off.
-
-- **One code path for one or many GPUs.** Runs as a single process, or under `torchrun` with `DistributedDataParallel`. Without a GPU it falls back to CPU and the `gloo` backend.
-- **Mixed precision.** fp16 autocast with a gradient scaler on CUDA, switched off on CPU.
-- **Atomic checkpoints.** A checkpoint is written to a temporary file and then renamed, so an interrupted write never leaves a broken file. The two most recent ones are kept as `last.pt` and `prev.pt`.
-- **Automatic resume.** A run continues from `last.pt` in its output folder, or from the file given with `--resume`. Model, optimizer and scaler state are restored.
-- **Time budget.** `--max-hours` stops the run before the session limit. All ranks agree on the stop, then a final checkpoint is saved.
-- **Plain logging.** Step, loss and iterations per second go to `log.jsonl`.
-
-### Run it
+## Run it
 
 ```bash
 pip install -r requirements.txt
 
-# single process (CPU or one GPU)
-python train.py --config configs/dummy_config.yaml --out run
+python checks.py                                                 # ~30 s; downloads MNIST on the first run
+python train.py --config configs/smoke.yaml --out run/smoke      # a few minutes on CPU, tests the chain
+python train.py --config configs/mnist.yaml --out run/mnist      # the real MNIST run
+python sample.py --ckpt run/mnist/last.pt                        # figures in plots/
 
-# two GPUs
-torchrun --nproc_per_node=2 train.py --config configs/dummy_config.yaml --out run
-
-# continue the same run for more steps
-python train.py --config configs/dummy_config.yaml --out run --total-steps 600
+# CIFAR-10 on two GPUs (Kaggle)
+torchrun --nproc_per_node=2 train.py --config configs/cifar10.yaml --out run/cifar10
 ```
 
-`configs/dummy_config.yaml` is the smoke test for this phase: 300 steps, a checkpoint every 100. `batch_size` in the config is the global batch and is split across the GPUs.
+On Kaggle, [`notebooks/mnist/train_mnist.ipynb`](notebooks/mnist/train_mnist.ipynb) does the whole run: it clones this repository, runs the checks, trains on every visible GPU with `torchrun`, and draws the figures. Notebook settings: *GPU T4 x2*, internet on.
+
+`checks.py` tests every piece before a long run: data range and padding, the noise schedule, output shapes for all three configs, zero initialization, fitting a single batch, sensitivity to the timestep and the label, and the sampler.
+
+## How the code is split
+
+| File | What it holds |
+|---|---|
+| `diffusion.py` | The algorithm: noise schedule, forward process, training loss with label dropout, sampler with classifier-free guidance. Works for any tensor shape. |
+| `unet.py` | The noise-prediction network. Built from the config: base channels, channel multipliers, residual blocks per level, attention resolutions. |
+| `data.py` | MNIST and CIFAR-10 as uint8 tensors in memory, scaled to [-1, 1] per batch. MNIST is padded from 28×28 to 32×32. |
+| `train.py` | Training loop: DDP, fp16 on GPU, EMA weights, warmup, gradient clipping, checkpoints, resume, time budget, sample grid every few thousand steps |
+| `sample.py` | Figures from a checkpoint: a grid per class, a guidance sweep, and the reverse process step by step |
+| `checks.py` | Pre-flight checks |
+| `notebooks/` | Kaggle notebooks that clone the repository and run training end to end |
+| `configs/` | `smoke.yaml` (tiny, CPU), `mnist.yaml` (6.5M parameters), `cifar10.yaml` (37M parameters) |
+| `toy.py` | The 2D toy (phase 1), self-contained |
+| `SUMMARY.md` | Step-by-step write-up: what each phase does, results, and every fix to the first drafts |
+
+## The model
+
+- U-Net with residual blocks (GroupNorm, SiLU, dropout) and self-attention at chosen resolutions and in the middle block
+- Timestep: sinusoidal embedding and an MLP. Class: a learned embedding with one extra "no label" row for guidance. The two are added and fed to every residual block.
+- Skip connections from every block of the down path to the matching block of the up path
+- Nearest-neighbor upsampling followed by a convolution, which avoids the checkerboard pattern of transposed convolutions
+- The last convolution of every residual block, every attention output and the final layer start at zero, so the untrained network is an identity map plus a zero output
+- Linear noise schedule from 1e-4 to 0.02 over 1000 steps; the network predicts the added noise
+- Classifier-free guidance: the label is dropped 10% of the time during training; sampling uses ε = ε_uncond + γ (ε_cond − ε_uncond)
+- Samples come from an exponential moving average of the weights
+
+| | MNIST | CIFAR-10 |
+|---|---|---|
+| Input | 1×32×32 | 3×32×32 |
+| Base channels, multipliers | 64, (1, 2, 2) | 128, (1, 2, 2, 2) |
+| Resolutions | 32 → 16 → 8 | 32 → 16 → 8 → 4 |
+| Attention at | 8×8 | 16×16 and 8×8 |
+| Parameters | 6.5M | 37M |
+
+## Training scaffold
+
+`train.py` targets Kaggle GPU sessions (2× T4, 12-hour limit), where a run has to survive being cut off.
+
+- **One code path for one or many GPUs.** Runs as a single process, or under `torchrun` with `DistributedDataParallel`. Without a GPU it falls back to CPU and the `gloo` backend.
+- **Mixed precision.** fp16 autocast with a gradient scaler on CUDA, switched off on CPU.
+- **Atomic checkpoints.** A checkpoint is written to a temporary file and then renamed, so an interrupted write never leaves a broken file. The two most recent ones are kept as `last.pt` and `prev.pt`. Each holds the model, the EMA weights, the optimizer, the scaler and the config.
+- **Automatic resume.** A run continues from `last.pt` in its output folder, or from the file given with `--resume`.
+- **Time budget.** `--max-hours` stops the run before the session limit. All ranks agree on the stop, then a final checkpoint is saved.
+- **Plain logging.** Step, loss, learning rate and iterations per second go to `log.jsonl`; sample grids go to `samples/`.
 
 ## Phase 1: toy DDPM on two moons
 
@@ -62,30 +97,7 @@ python toy.py             # loads run/toy_model.pt if present, otherwise trains
 python toy.py --retrain   # train from scratch
 ```
 
-The script checks every step as it goes (data scale, schedule, output shape, sensitivity to t and to the label, loss range) and writes eight plots to `plots/`. [`SUMMARY.md`](SUMMARY.md) walks through each step with the plots and explains the results.
-
-## Planned model
-
-These are the choices currently written into the drafts:
-
-- U-Net with 128 base channels and channel multipliers (1, 2, 2, 2)
-- Residual blocks with GroupNorm and SiLU, conditioned on a sinusoidal timestep embedding plus a class embedding
-- Self-attention at 16×16 and 8×8, and in the middle block
-- Linear noise schedule from 1e-4 to 0.02 over 1000 steps
-- Classifier-free guidance, with the class label dropped 10% of the time during training
-
-## Files
-
-| File | Purpose |
-|---|---|
-| `train.py` | Training scaffold (phase 0) |
-| `configs/dummy_config.yaml` | Smoke-test configuration |
-| `toy.py` | 2D toy DDPM with classifier-free guidance (phase 1) |
-| `plots/` | Plots produced by `toy.py` |
-| `SUMMARY.md` | Step-by-step write-up of the toy phase: plots, results, fixes, open questions answered |
-| `unet.py` | U-Net for CIFAR-10 (phase 2, draft) |
-
 ## Next steps
 
-1. Get the U-Net to run and check its shapes with a forward pass
-2. Train on CIFAR-10, add sampling, report FID and a sample grid
+1. Train on MNIST, make the sample grids and the guidance sweep
+2. Train on CIFAR-10 on Kaggle, report FID
