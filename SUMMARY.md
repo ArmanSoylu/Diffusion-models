@@ -1,6 +1,6 @@
 # Diffusion Project: Summary
 
-Last updated: December 29, 2026 · Status: **toy, MNIST and CIFAR-10 trained**; FID and the write-up next.
+Last updated: December 30, 2026 · Status: **toy, MNIST and CIFAR-10 done**, CIFAR-10 FID 7.72; the demo page is next.
 
 ---
 
@@ -18,7 +18,7 @@ That's why the project follows one rule: **each stage adds exactly one new diffi
 | Kaggle chain | DDP + fp16 + checkpoint/resume (`train.py`) | infrastructure | tested; now trains the real U-Net |
 | **Toy** | 2D two moons, DDPM + CFG (`toy.py`) | the algorithm | **done** |
 | **MNIST** | same algorithm + U-Net, 1×32×32 images | network architecture | **done** (results in 7.8) |
-| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | **trained** (section 8); FID not measured yet |
+| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | **done**, FID 7.72 (section 8) |
 | Write-up + site | trajectories, γ slider | presentation | — |
 
 Dropped from the plan: Tiny ImageNet, the TPU/JAX port. Deferred: flow matching, latent diffusion.
@@ -286,7 +286,7 @@ Added: `num_res_blocks` (2 per level), dropout, zero initialization, the `null_c
 | **Sample grid** every 2,000 steps | One row per digit at γ = 3, from the same starting noise every time, so the grids show progress. |
 | **EMA in the checkpoint** | Resume restores the average too. |
 
-### 7.6 Checks (`checks.py`): 19/19 OK
+### 7.6 Checks (`checks.py`): 21/21 OK
 
 | Group | What it verifies |
 |---|---|
@@ -297,6 +297,7 @@ Added: `num_res_blocks` (2 per level), dropout, zero initialization, the `null_c
 | Learning | fitting one fixed batch: loss 1.012 → 0.005 in 60 steps |
 | Sensitivity | a different t, a different label and the NULL label each change the output |
 | Sampler | γ = 0, 1, 3 give the right shape, finite values and the requested snapshots |
+| Known answer | for data that is a single Gaussian the perfect noise prediction has a formula; with it, both samplers (DDPM and the later DDIM, section 8) give back the right mean and std |
 
 The sensitivity checks run **after** the fitting steps. Because of the zero initialization, an untrained model outputs 0 whatever its input, so the check would fail on a perfectly correct model.
 
@@ -369,7 +370,7 @@ Until t = 500 there is almost nothing to see. By t = 250 every digit is readable
 
 Averages of the logged values (one batch every 100 steps). Almost all of the drop happens in the first 2,000 steps, and the digits are already readable in the step-2,000 sample grid. After that the loss is a poor guide to quality: single batches jump between 0.01 and 0.03 depending on which t values they draw. The sample grids say more.
 
-**What isn't measured yet:** "all 100 are correct" is a judgment by eye. A number would need a separate digit classifier run on a few thousand samples. For CIFAR-10 the plan is FID.
+**What isn't measured yet:** "all 100 are correct" is a judgment by eye. A number would need a separate digit classifier run on a few thousand samples. CIFAR-10 is measured with FID (section 8).
 
 ---
 
@@ -435,7 +436,45 @@ Same order as MNIST, but later: at t = 250 most images are only a rough outline,
 
 The loss is almost flat after step 5,000, while the sample grids keep improving: at step 5,000 many animals are blobs, at 20,000 most have a proper shape, and by 50,000 they are sharper. As with MNIST, the grids say more than the loss.
 
-**What isn't measured yet:** everything above is a judgment by eye. The standard number is **FID**, which compares thousands of generated images with real ones (lower is better). It also remains to be checked that the model isn't copying training images, by finding the closest real image to a few samples.
+### Measured quality: FID
+
+Everything above is a judgment by eye. `evaluate.py` puts numbers on it.
+
+**What FID is:** a pretrained network (Inception) turns every image into 2048 numbers that describe its content. The real images form one cloud of points, the generated ones another, and FID is the distance between the two clouds. Lower is better. It punishes both bad images and a lack of variety.
+
+**DDIM, the faster sampler.** FID needs up to 50,000 images. At 1,000 steps each that would take about 23 hours on two T4s. `sample_ddim` uses the same trained model with 100 steps. The predicted noise also gives an estimate of the clean image; DDIM takes that estimate and puts it back at a lower noise level, and that level can be about 10 steps away instead of 1. It adds no fresh noise, so the starting noise decides the image completely.
+
+| Images | γ | FID |
+|---|---|---|
+| 10,000 | 0 | 18.06 |
+| 10,000 | 1 | 13.48 |
+| 10,000 | **1.5** | **9.68** |
+| 10,000 | 2 | 9.69 |
+| 10,000 | 3 | 13.57 |
+| **50,000** | **1.5** | **7.72** |
+| 10,000 real test images | | 3.15 |
+
+- **The last row is a check of the measurement.** Unseen real photos score 3.15, the value usually reported for CIFAR-10, so the FID code can be trusted. It also shows that 0 is out of reach at 10,000 images.
+- **Compare only rows with the same number of images.** FID comes out higher with fewer images, which is why the same model gets 9.68 and 7.72.
+- **The best γ is 1.5–2, not 3.** The two are practically tied. With less guidance some images don't look like anything; with more, single images look cleaner but resemble each other. That is the thinner moon from the toy, now as a number: γ = 3 makes the nicest figure, but a less varied set.
+- **For scale:** the original DDPM paper reports 3.17 after 800,000 steps, 16 times as many. The setups differ (that model has no labels and samples with 1,000 steps), so this is only a rough comparison.
+
+### Does it copy the training images?
+
+For each of the 10,000 images at γ = 1.5, `evaluate.py` finds the closest training image, mirrored ones included. Real test images can't be copies, so they show how close an honest new image gets. "Unusually close" means closer than 99% of the test images.
+
+| Distance measured on | Median, generated | Median, real test | Generated and unusually close (test: 1%) |
+|---|---|---|---|
+| Inception features | 12.49 | 11.67 | 0.0% |
+| Pixels | 9.70 | 9.11 | 0.2% |
+
+The generated images are on average *farther* from the training set than real new photos are, so there is no sign of copying. These are the ten most suspicious ones, the closest of all 10,000 by Inception features:
+
+![Closest training images](plots/cifar10_nearest.png)
+
+Same kind of scene, but different animals, poses and backgrounds. (Some neighbors appear twice because a photo and its mirror image both count.)
+
+The pixel comparison turned up one failed sample: a "dog" that is an almost empty white square.
 
 ---
 
@@ -446,17 +485,19 @@ The loss is almost flat after step 5,000, while the sample grids keep improving:
 | `toy.py` | Toy DDPM + CFG: data, schedule, model, training, sampling, plots, checks |
 | `plots/toy_*.png` | The 8 toy plots in this document |
 | `plots/mnist_*.png` | The 3 MNIST figures in 7.8, made by `sample.py` |
-| `plots/cifar10_*.png` | The 3 CIFAR-10 figures in section 8, made by `sample.py` |
-| `diffusion.py` | Schedule, forward process, loss, CFG sampler; shared by MNIST and CIFAR-10 |
+| `plots/cifar10_*.png` | The 4 CIFAR-10 figures in section 8, made by `sample.py` and `evaluate.py` |
+| `diffusion.py` | Schedule, forward process, loss, CFG samplers (DDPM and DDIM); shared by MNIST and CIFAR-10 |
 | `unet.py` | The U-Net (fixed draft, section 7.4) |
 | `data.py` | MNIST and CIFAR-10 loading and scaling |
 | `train.py` | Training loop: DDP, fp16, EMA, checkpoints, resume, time budget, sample grids |
 | `sample.py` | Figures from a checkpoint: per-class grid, guidance sweep, reverse process |
+| `evaluate.py` | FID for several guidance values, and the search for copied training images (CIFAR-10) |
 | `checks.py` | Pre-flight checks for the image pipeline |
 | `configs/smoke.yaml` | Tiny model, 300 steps: tests the training chain on CPU |
 | `configs/mnist.yaml` | MNIST run, 6.47M parameters |
 | `configs/cifar10.yaml` | CIFAR-10 run on Kaggle, 37.07M parameters |
 | `notebooks/mnist/train_mnist.ipynb` | Kaggle notebook: clone, checks, `torchrun` training on 2× T4, figures |
 | `notebooks/cifar10/train_cifar10.ipynb` | The same for CIFAR-10 |
+| `notebooks/cifar10/evaluate_cifar10.ipynb` | Runs `evaluate.py` on the trained checkpoint (~4 h on 2× T4) |
 | `run/`, `data/` | Checkpoints and downloaded datasets (not in git) |
 | `requirements.txt` | Dependencies |

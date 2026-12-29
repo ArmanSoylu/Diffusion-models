@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from data import load_dataset, to_model_range
-from diffusion import Schedule, q_sample, diffusion_loss, sample
+from diffusion import Schedule, q_sample, diffusion_loss, sample, sample_ddim
 from train import build_model
 
 failures = 0
@@ -94,6 +94,21 @@ def main():
         out, snaps = sample(model, labels, gamma, short, (1, 32, 32), keep=(49, 25))
         check(out.shape == (2, 1, 32, 32) and torch.isfinite(out).all() and set(snaps) == {49, 25},
               f"gamma {gamma}: shape {tuple(out.shape)}, finite, snapshots {sorted(snaps)}")
+
+    print("7) Both samplers against a known answer (full schedule)")
+    # If the data is one Gaussian, the best possible noise prediction has a formula. A correct sampler that uses this
+    # formula as its "model" must give back the mean and std of the data.
+    mean, std = 0.3, 0.5
+
+    def exact(x, t, y):
+        a = sched.alpha_bars[t].view(-1, 1)
+        return (1 - a).sqrt() * (x - a.sqrt() * mean) / (a * std ** 2 + 1 - a)
+    exact.null_class = 0
+    labels = torch.zeros(20000, dtype=torch.long)
+    for name, out in (("DDPM, 1000 steps", sample(exact, labels, 1, sched, (1,))[0]),
+                      ("DDIM, 100 steps", sample_ddim(exact, labels, 1, sched, (1,), steps=100))):
+        check(abs(out.mean() - mean) < 0.02 and abs(out.std() - std) < 0.02,
+              f"{name}: mean {out.mean():.3f}, std {out.std():.3f} (data: {mean}, {std})")
 
     print(f"\n{'all checks passed' if failures == 0 else f'{failures} check(s) FAILED'}")
     sys.exit(1 if failures else 0)

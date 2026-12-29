@@ -5,6 +5,7 @@ DDPM with classifier-free guidance: the same math as toy.py, for tensors of any 
     loss:      || eps - model(x_t, t, y) ||^2      (y replaced by the null class with probability p_uncond)
     CFG:       eps = eps_u + gamma * (eps_c - eps_u)
     reverse:   x_{t-1} = (x_t - beta_t / sqrt(1 - a_bar_t) * eps) / sqrt(alpha_t) + sqrt(beta_t) * z
+    DDIM:      x_s = sqrt(a_bar_s) * x0_hat + sqrt(1 - a_bar_s) * eps      (s < t, any distance; no fresh noise)
 """
 import torch
 import torch.nn.functional as F
@@ -45,6 +46,20 @@ def diffusion_loss(model, x0, y, sched, p_uncond, null_class):
     return F.mse_loss(model(x_t, t, y).float(), eps)  # loss in fp32 even under autocast
 
 
+def guided_eps(model, x, t, labels, gamma):
+    """The noise prediction with classifier-free guidance, for one timestep t shared by the whole batch."""
+    tt = torch.full((x.shape[0],), t, device=x.device)
+    y_u = torch.full_like(labels, model.null_class)
+    # gamma 0 and 1 need only one of the two predictions, so they cost half
+    if gamma == 1:
+        return model(x, tt, labels).float()
+    if gamma == 0:
+        return model(x, tt, y_u).float()
+    # conditional and unconditional predictions in one batch, then split
+    eps_c, eps_u = model(torch.cat([x, x]), torch.cat([tt, tt]), torch.cat([labels, y_u])).float().chunk(2)
+    return eps_u + gamma * (eps_c - eps_u)
+
+
 @torch.no_grad()
 def sample(model, labels, gamma, sched, shape, keep=(), add_noise=True, generator=None):
     """
@@ -53,24 +68,12 @@ def sample(model, labels, gamma, sched, shape, keep=(), add_noise=True, generato
     """
     n, device = labels.shape[0], labels.device
     x = torch.randn((n, *shape), device=device, generator=generator)  # x_T: pure noise
-    y_u = torch.full_like(labels, model.null_class)
     snapshots = {}
 
     for t in reversed(range(sched.T)):
         if t in keep:
             snapshots[t] = x.clone()
-        tt = torch.full((n,), t, device=device)
-
-        # gamma 0 and 1 need only one of the two predictions, so they cost half
-        if gamma == 1:
-            eps = model(x, tt, labels).float()
-        elif gamma == 0:
-            eps = model(x, tt, y_u).float()
-        else:
-            # conditional and unconditional predictions in one batch, then split
-            eps_c, eps_u = model(torch.cat([x, x]), torch.cat([tt, tt]), torch.cat([labels, y_u])).float().chunk(2)
-            eps = eps_u + gamma * (eps_c - eps_u)
-
+        eps = guided_eps(model, x, t, labels, gamma)
         mean = (x - sched.betas[t] / (1 - sched.alpha_bars[t]).sqrt() * eps) / sched.alphas[t].sqrt()
         if t > 0 and add_noise:
             x = mean + sched.betas[t].sqrt() * torch.randn(x.shape, device=device, generator=generator)
@@ -78,3 +81,23 @@ def sample(model, labels, gamma, sched, shape, keep=(), add_noise=True, generato
             x = mean
 
     return x, snapshots
+
+
+@torch.no_grad()
+def sample_ddim(model, labels, gamma, sched, shape, steps=100, generator=None):
+    """
+    The same trained model in far fewer steps. At each step: estimate the clean image x0_hat from the predicted noise,
+    then put it back at a lower noise level s with that same noise. Since x0_hat and eps describe any noise level, s
+    doesn't have to be t - 1: with 1000 training steps and steps=100, about 10 levels are skipped at a time.
+    """
+    x = torch.randn((labels.shape[0], *shape), device=labels.device, generator=generator)
+    ts = torch.linspace(sched.T - 1, 0, steps).round().long().tolist()  # 999, 989, ..., 10, 0
+
+    for t, s in zip(ts, ts[1:] + [None]):
+        eps = guided_eps(model, x, t, labels, gamma)
+        a_t = sched.alpha_bars[t]
+        x0_hat = (x - (1 - a_t).sqrt() * eps) / a_t.sqrt()
+        if s is None:
+            return x0_hat  # last step: no noise left to put back
+        a_s = sched.alpha_bars[s]
+        x = a_s.sqrt() * x0_hat + (1 - a_s).sqrt() * eps

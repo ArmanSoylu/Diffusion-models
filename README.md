@@ -2,7 +2,7 @@
 
 A class-conditional DDPM with classifier-free guidance, written in plain PyTorch and built in small phases: 2D toy data first, then MNIST, then CIFAR-10. The end goal is to show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
 
-**This is work in progress.** The toy, MNIST and CIFAR-10 models are trained. Measuring FID and building the demo come next.
+**This is work in progress.** The toy, MNIST and CIFAR-10 models are done; the CIFAR-10 model reaches **FID 7.72**. The live demo comes next.
 
 ## Status
 
@@ -11,7 +11,7 @@ A class-conditional DDPM with classifier-free guidance, written in plain PyTorch
 | 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works; now trains the real model (`configs/smoke.yaml`) |
 | 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
 | 2 | Class-conditional U-Net on MNIST, padded to 32×32 (`configs/mnist.yaml`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
-| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Trained (see below); FID not measured yet |
+| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Done, FID 7.72 (see below) |
 
 Each phase is verified on its own before the next one depends on it. MNIST and CIFAR-10 run the same code: only the config changes.
 
@@ -31,7 +31,7 @@ torchrun --nproc_per_node=2 train.py --config configs/cifar10.yaml --out run/cif
 
 On Kaggle, [`notebooks/mnist/train_mnist.ipynb`](notebooks/mnist/train_mnist.ipynb) and [`notebooks/cifar10/train_cifar10.ipynb`](notebooks/cifar10/train_cifar10.ipynb) do the whole run: each clones this repository, runs the checks, trains on every visible GPU with `torchrun`, and draws the figures. Notebook settings: *GPU T4 x2*, internet on.
 
-`checks.py` tests every piece before a long run: data range and padding, the noise schedule, output shapes for all three configs, zero initialization, fitting a single batch, sensitivity to the timestep and the label, and the sampler.
+`checks.py` tests every piece before a long run: data range and padding, the noise schedule, output shapes for all three configs, zero initialization, fitting a single batch, sensitivity to the timestep and the label, and both samplers against a case with a known answer.
 
 ## How the code is split
 
@@ -42,6 +42,7 @@ On Kaggle, [`notebooks/mnist/train_mnist.ipynb`](notebooks/mnist/train_mnist.ipy
 | `data.py` | MNIST and CIFAR-10 as uint8 tensors in memory, scaled to [-1, 1] per batch. MNIST is padded from 28×28 to 32×32. |
 | `train.py` | Training loop: DDP, fp16 on GPU, EMA weights, warmup, gradient clipping, checkpoints, resume, time budget, sample grid every few thousand steps |
 | `sample.py` | Figures from a checkpoint: a grid per class, a guidance sweep, and the reverse process step by step |
+| `evaluate.py` | CIFAR-10 numbers: FID over guidance values, and a search for copied training images |
 | `checks.py` | Pre-flight checks |
 | `notebooks/` | Kaggle notebooks that clone the repository and run training end to end |
 | `configs/` | `smoke.yaml` (tiny, CPU), `mnist.yaml` (6.5M parameters), `cifar10.yaml` (37M parameters) |
@@ -123,7 +124,28 @@ Guidance matters much more here than on MNIST. At γ = 1 some columns are still 
 
 ![CIFAR-10 reverse process](plots/cifar10_reverse.png)
 
+### FID
+
+Measured against the 50,000 training images, sampling with 100-step DDIM:
+
+| Images | γ = 0 | γ = 1 | γ = 1.5 | γ = 2 | γ = 3 |
+|---|---|---|---|---|---|
+| 10,000 | 18.06 | 13.48 | **9.68** | 9.69 | 13.57 |
+| 50,000 | | | **7.72** | | |
+
+Real test images score 3.15 with the same code. Moderate guidance is best: γ = 3 gives cleaner single images but less variety.
+
+### Does it copy the training images?
+
+No sign of it. Generated images are on average farther from their closest training image than real test photos are. The figure shows the ten closest cases out of 10,000: similar scenes, different pictures.
+
+![Closest training images](plots/cifar10_nearest.png)
+
+```bash
+pip install --no-deps pytorch-fid     # Inception weights used for published FID values
+torchrun --nproc_per_node=2 evaluate.py --ckpt run/cifar10/last.pt
+```
+
 ## Next steps
 
-1. Measure FID on CIFAR-10, and check samples against their nearest training images
-2. Show the sampling process as a live demo
+1. Show the sampling process as a live demo
