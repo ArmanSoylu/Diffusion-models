@@ -226,6 +226,10 @@ def main():
             model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None)
         raw_model = model.module if isinstance(model, DDP) else model
 
+        # One seed up to here, so every GPU builds the same model. From here on each GPU needs its own random
+        # numbers, otherwise they all draw the same timesteps and noise. start_step: a resumed run gets new ones too.
+        torch.manual_seed(cfg.get("seed", 0) + start_step + rank)
+
         dataloader, sampler = get_dataloader(cfg, per_gpu_batch, world_size, rank, is_main_process)
 
         # Timeout protection

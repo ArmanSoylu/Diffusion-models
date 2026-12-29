@@ -1,6 +1,6 @@
 # Diffusion Project: Summary
 
-Last updated: December 28, 2026 · Status: **toy and MNIST stages done**, CIFAR-10 next.
+Last updated: December 29, 2026 · Status: **toy, MNIST and CIFAR-10 trained**; FID and the write-up next.
 
 ---
 
@@ -18,7 +18,7 @@ That's why the project follows one rule: **each stage adds exactly one new diffi
 | Kaggle chain | DDP + fp16 + checkpoint/resume (`train.py`) | infrastructure | tested; now trains the real U-Net |
 | **Toy** | 2D two moons, DDPM + CFG (`toy.py`) | the algorithm | **done** |
 | **MNIST** | same algorithm + U-Net, 1×32×32 images | network architecture | **done** (results in 7.8) |
-| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | config ready, next |
+| CIFAR-10 | same code, bigger config, long runs on Kaggle | scale | **trained** (section 8); FID not measured yet |
 | Write-up + site | trajectories, γ slider | presentation | — |
 
 Dropped from the plan: Tiny ImageNet, the TPU/JAX port. Deferred: flow matching, latent diffusion.
@@ -307,7 +307,7 @@ The training chain was also run end to end on CPU with `configs/smoke.yaml` (0.6
 - **Two processes (DDP, gloo):** each gets 64 of the 128 images per step; with `--max-hours 0.0003` both stop together at the first check (step 50), save and exit with code 0.
 - **`sample.py`** writes all three figures from the resumed checkpoint.
 
-After only 400 steps some smoke-model samples come out completely white, black or on a gray background, even at γ = 0. A small bias in the predicted noise adds up over 1000 reverse steps and shifts the brightness. The trained MNIST model doesn't do this: in its final sample grid the background is black in all 80 images. If it comes back on CIFAR-10, the standard fix is to clip the predicted clean image to [−1, 1] at every reverse step.
+After only 400 steps some smoke-model samples come out completely white, black or on a gray background, even at γ = 0. A small bias in the predicted noise adds up over 1000 reverse steps and shifts the brightness. The trained MNIST model doesn't do this: in its final sample grid the background is black in all 80 images. Neither does the CIFAR-10 model (section 8). If it ever comes back, the standard fix is to clip the predicted clean image to [−1, 1] at every reverse step.
 
 ### 7.7 Speed
 
@@ -373,13 +373,80 @@ Averages of the logged values (one batch every 100 steps). Almost all of the dro
 
 ---
 
-## 8. Files
+## 8. CIFAR-10 stage
+
+Same code, different config: `configs/cifar10.yaml`. What changes compared to MNIST:
+
+| | MNIST | CIFAR-10 |
+|---|---|---|
+| Images | 1×32×32 digits, black background | 3×32×32 color photos, randomly mirrored |
+| Parameters | 6.47M | 37.07M |
+| Work per image | 1× | 4.4× |
+| Steps | 10,000 | 50,000 |
+| EMA decay | 0.999 | 0.9999 (longer run, longer average) |
+
+**Time:** scaling the MNIST times by 4.4 predicted 0.54 s per step. It was actually faster, probably because larger layers keep the GPU busier.
+
+| What | Time |
+|---|---|
+| One training step (batch 128, 64 per GPU) | 0.36 s |
+| One sample grid (80 images, γ = 3) | ~4.4 min |
+| Training, 50,000 steps with 10 sample grids | ~5.8 h |
+| Whole notebook, with checks and figures | ~6.0 h |
+
+**Fix before this run: both GPUs drew the same random numbers.** `train.py` set one seed for all processes. That is right while the model is being built, because every GPU must start from the same weights. But the timesteps, the noise, the label dropout and the mirroring came from the same seed too, so the two GPUs drew identical ones for their different images. It is silent: no crash, and the MNIST run still trained well, but each step saw 64 different (t, noise) pairs instead of 128. Now each process gets its own seed after the model is built, `seed + start_step + rank`. Checked with two processes: their first timesteps differ.
+
+### Results
+
+Trained on Kaggle on two T4 GPUs, December 28-29, 2026: 50,000 steps, no errors. All figures use the EMA weights.
+
+**Samples: ten per class at γ = 3**
+
+![CIFAR-10 samples](plots/cifar10_grid.png)
+
+By eye, almost every image is recognizable as its class. Vehicles, horses and deer are the cleanest. The weak spots are animals up close: some birds are just a bent neck, the last cat is a shapeless patch of fur, and the ninth dog is a dark blur. One airplane has a wing too many.
+
+**Guidance sweep**
+
+![CIFAR-10 guidance sweep](plots/cifar10_cfg.png)
+
+Guidance matters much more here than on MNIST, where γ = 1 was already enough.
+
+- **γ = 0:** the label is ignored. The "cat" column shows a truck, the "ship" column a car.
+- **γ = 1:** the label is followed, but not reliably: the airplane and the cat are unrecognizable.
+- **γ = 3:** almost every column is clearly its class.
+- **γ = 5:** cleaner, more typical objects, sometimes with a different composition: the whole horse becomes a horse's head.
+
+**From noise to image**
+
+![CIFAR-10 reverse process](plots/cifar10_reverse.png)
+
+Same order as MNIST, but later: at t = 250 most images are only a rough outline, and they become clear around t = 100. Photos have fine detail that stays hidden under the noise longer than a thick white stroke on black.
+
+**Loss**
+
+| Steps | Average loss |
+|---|---|
+| 1–1,000 | 0.132 |
+| 1,001–5,000 | 0.033 |
+| 10,001–20,000 | 0.031 |
+| 30,001–40,000 | 0.030 |
+| 45,001–50,000 | 0.030 |
+
+The loss is almost flat after step 5,000, while the sample grids keep improving: at step 5,000 many animals are blobs, at 20,000 most have a proper shape, and by 50,000 they are sharper. As with MNIST, the grids say more than the loss.
+
+**What isn't measured yet:** everything above is a judgment by eye. The standard number is **FID**, which compares thousands of generated images with real ones (lower is better). It also remains to be checked that the model isn't copying training images, by finding the closest real image to a few samples.
+
+---
+
+## 9. Files
 
 | File | What |
 |---|---|
 | `toy.py` | Toy DDPM + CFG: data, schedule, model, training, sampling, plots, checks |
 | `plots/toy_*.png` | The 8 toy plots in this document |
 | `plots/mnist_*.png` | The 3 MNIST figures in 7.8, made by `sample.py` |
+| `plots/cifar10_*.png` | The 3 CIFAR-10 figures in section 8, made by `sample.py` |
 | `diffusion.py` | Schedule, forward process, loss, CFG sampler; shared by MNIST and CIFAR-10 |
 | `unet.py` | The U-Net (fixed draft, section 7.4) |
 | `data.py` | MNIST and CIFAR-10 loading and scaling |
@@ -390,5 +457,6 @@ Averages of the logged values (one batch every 100 steps). Almost all of the dro
 | `configs/mnist.yaml` | MNIST run, 6.47M parameters |
 | `configs/cifar10.yaml` | CIFAR-10 run on Kaggle, 37.07M parameters |
 | `notebooks/mnist/train_mnist.ipynb` | Kaggle notebook: clone, checks, `torchrun` training on 2× T4, figures |
+| `notebooks/cifar10/train_cifar10.ipynb` | The same for CIFAR-10 |
 | `run/`, `data/` | Checkpoints and downloaded datasets (not in git) |
 | `requirements.txt` | Dependencies |

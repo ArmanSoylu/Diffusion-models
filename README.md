@@ -2,7 +2,7 @@
 
 A class-conditional DDPM with classifier-free guidance, written in plain PyTorch and built in small phases: 2D toy data first, then MNIST, then CIFAR-10. The end goal is to show the sampling process as a live demo on [armansoylu.me](https://armansoylu.me).
 
-**This is work in progress.** The toy model and the MNIST model are done. CIFAR-10 is next, with the same code and a bigger config.
+**This is work in progress.** The toy, MNIST and CIFAR-10 models are trained. Measuring FID and building the demo come next.
 
 ## Status
 
@@ -11,7 +11,7 @@ A class-conditional DDPM with classifier-free guidance, written in plain PyTorch
 | 0 | Training scaffold: multi-GPU, mixed precision, checkpoint and resume, time budget | Works; now trains the real model (`configs/smoke.yaml`) |
 | 1 | Toy DDPM on 2D two-moons data with classifier-free guidance (`toy.py`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
 | 2 | Class-conditional U-Net on MNIST, padded to 32×32 (`configs/mnist.yaml`) | Done (see below and [`SUMMARY.md`](SUMMARY.md)) |
-| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Next; config ready |
+| 3 | Same code on CIFAR-10, trained on Kaggle (`configs/cifar10.yaml`), sample grids, FID | Trained (see below); FID not measured yet |
 
 Each phase is verified on its own before the next one depends on it. MNIST and CIFAR-10 run the same code: only the config changes.
 
@@ -29,7 +29,7 @@ python sample.py --ckpt run/mnist/last.pt                        # figures in pl
 torchrun --nproc_per_node=2 train.py --config configs/cifar10.yaml --out run/cifar10
 ```
 
-On Kaggle, [`notebooks/mnist/train_mnist.ipynb`](notebooks/mnist/train_mnist.ipynb) does the whole run: it clones this repository, runs the checks, trains on every visible GPU with `torchrun`, and draws the figures. Notebook settings: *GPU T4 x2*, internet on.
+On Kaggle, [`notebooks/mnist/train_mnist.ipynb`](notebooks/mnist/train_mnist.ipynb) and [`notebooks/cifar10/train_cifar10.ipynb`](notebooks/cifar10/train_cifar10.ipynb) do the whole run: each clones this repository, runs the checks, trains on every visible GPU with `torchrun`, and draws the figures. Notebook settings: *GPU T4 x2*, internet on.
 
 `checks.py` tests every piece before a long run: data range and padding, the noise schedule, output shapes for all three configs, zero initialization, fitting a single batch, sensitivity to the timestep and the label, and the sampler.
 
@@ -111,7 +111,19 @@ The digits take shape between t = 500 and t = 250; the remaining steps remove th
 
 ![MNIST reverse process](plots/mnist_reverse.png)
 
+## Phase 3: CIFAR-10
+
+The same code with a 37M-parameter U-Net, trained for 50,000 steps on two Kaggle T4 GPUs in about 6 hours. Ten samples per class at γ = 3:
+
+![CIFAR-10 samples](plots/cifar10_grid.png)
+
+Guidance matters much more here than on MNIST. At γ = 1 some columns are still unrecognizable; at γ = 3 almost every one is clearly its class. Each column starts from the same noise.
+
+![CIFAR-10 guidance sweep](plots/cifar10_cfg.png)
+
+![CIFAR-10 reverse process](plots/cifar10_reverse.png)
+
 ## Next steps
 
-1. Train on CIFAR-10 on Kaggle, report FID
+1. Measure FID on CIFAR-10, and check samples against their nearest training images
 2. Show the sampling process as a live demo
